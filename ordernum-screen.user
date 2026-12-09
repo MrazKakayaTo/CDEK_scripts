@@ -1,0 +1,110 @@
+// ==UserScript==
+// @name         ЭК5 — номер заказа на FSV
+// @namespace    http://tampermonkey.net/
+// @version      1.0
+// @description  Показывает номер заказа сверху на полноэкранном route-view
+// @author       you
+// @match        *://*.cdek.ru/*
+// @match        *://*.cdek-express.cn/*
+// @grant        none
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  let lastWaybill = null;
+
+  // Перехват XHR
+  const origOpen = XMLHttpRequest.prototype.open;
+  const origSend = XMLHttpRequest.prototype.send;
+
+  XMLHttpRequest.prototype.open = function (method, url) {
+    this._url = url;
+    return origOpen.apply(this, arguments);
+  };
+
+  XMLHttpRequest.prototype.send = function (body) {
+    if (this._url && this._url.includes('/web/warehouse/order/route/view')) {
+      try {
+        const data = typeof body === 'string' ? JSON.parse(body) : body;
+        if (data && data.waybillNumber) {
+          lastWaybill = String(data.waybillNumber);
+        }
+      } catch (e) {}
+    }
+    return origSend.apply(this, arguments);
+  };
+
+  // Перехват fetch (на всякий случай)
+  const origFetch = window.fetch;
+  window.fetch = function (input, init) {
+    const url = typeof input === 'string' ? input : input.url;
+    if (url && url.includes('/web/warehouse/order/route/view') && init && init.body) {
+      try {
+        const data = typeof init.body === 'string' ? JSON.parse(init.body) : init.body;
+        if (data && data.waybillNumber) {
+          lastWaybill = String(data.waybillNumber);
+        }
+      } catch (e) {}
+    }
+    return origFetch.apply(this, arguments);
+  };
+
+  function formatWaybill(num) {
+    if (!num || num.length < 4) return num;
+    const main = num.slice(0, -4);
+    const last = num.slice(-4);
+    return `<span style="font-size: 40px; font-weight: 500;">${main}</span><span style="font-size: 60px; font-weight: 800; margin-left: 4px;">${last}</span>`;
+  }
+
+  function inject() {
+    if (!lastWaybill) return;
+
+    const fullscreen = document.querySelector('.fullscreen');
+    if (!fullscreen) return;
+
+    const routeView = fullscreen.querySelector('.route-view');
+    if (!routeView) return;
+
+    // Уже вставили — выходим
+    if (routeView.querySelector('.ek5-order-number')) return;
+
+    const top = routeView.querySelector('#top') || routeView.querySelector('.flex-row.flex-space-between');
+    if (!top) return;
+
+    const el = document.createElement('div');
+    el.className = 'ek5-order-number';
+    el.style.cssText = `
+      position: absolute;
+      top: 8px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 10000;
+      background: rgba(0,0,0,0.75);
+      color: #fff;
+      padding: 6px 16px;
+      border-radius: 8px;
+      font-family: Roboto, Arial, sans-serif;
+      letter-spacing: 1px;
+      pointer-events: none;
+      white-space: nowrap;
+    `;
+    el.innerHTML = formatWaybill(lastWaybill);
+
+    routeView.style.position = 'relative';
+    routeView.appendChild(el);
+  }
+
+  // Следим за появлением fullscreen
+  const observer = new MutationObserver(() => {
+    inject();
+  });
+
+  observer.observe(document.body, {
+    childList: true,
+    subtree: true
+  });
+
+  // На всякий случай периодически проверяем
+  setInterval(inject, 300);
+})();
