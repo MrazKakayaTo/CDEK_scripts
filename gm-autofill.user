@@ -1,30 +1,30 @@
 // ==UserScript==
 // @name         CDEK ЭК5: автовставка ГМ
-// @namespace    ek5-gm-autofill
+// @namespace    mrazkakayato
 // @version      3.0
 // @description  Кнопка "Вставка ГМ" слева от "Настройка" на экране комплексной консолидации; выпадающее окно вставляет ГМ по одному и жмёт Enter
 // @author       tg: @mrazkakayato
-// @match        https://ek5.cdek.ru/*
+// @match        *://*.cdek.ru/*
 // @run-at       document-idle
 // @grant        none
 // ==/UserScript==
-
+ 
 (function () {
   'use strict';
-
+ 
   const INPUT_SEL = 'cdek-input[formcontrolname="barcode"] input';
   const TABS_SEL = 'app-filter cdek-button-toggle[formcontrolname="tabs"]'; // Раскладка/Сборка/Пломбы/Удаление
   const HEADER_NAME = '№ ГМ';
   const ACCENT = '#13999a';
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
+ 
   let btn = null;
   let panel = null;
   let running = false;
-
+ 
   // ───────── поиск элементов ─────────
   const getInput = () => document.querySelector(INPUT_SEL);
-
+ 
   function findSettingsBtn() {
     const list = document.querySelectorAll('.search-field-block__buttons > cdek-button');
     for (const el of list) {
@@ -33,7 +33,7 @@
     }
     return null;
   }
-
+ 
   // ───────── работа с полем ─────────
   function setValue(input, value) {
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
@@ -42,14 +42,14 @@
     input.dispatchEvent(new Event('input', { bubbles: true }));
     input.dispatchEvent(new Event('change', { bubbles: true }));
   }
-
+ 
   function pressEnter(input) {
     const o = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
     input.dispatchEvent(new KeyboardEvent('keydown', o));
     input.dispatchEvent(new KeyboardEvent('keypress', o));
     input.dispatchEvent(new KeyboardEvent('keyup', o));
   }
-
+ 
   function parseGm(text) {
     const out = [];
     let col = -1;
@@ -67,12 +67,12 @@
     }
     return out;
   }
-
+ 
   // ───────── кнопка ─────────
   function placeButton(settings) {
     const host = settings.parentElement;
     if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
-
+ 
     if (!btn || !btn.isConnected) {
       btn = settings.cloneNode(true); // клон подхватывает родной стиль кнопки
       btn.id = 'gm-filler-btn';
@@ -88,26 +88,27 @@
       });
       host.appendChild(btn);
     }
+    // ставим левее "Настройка" на той же линии
     btn.style.cssText =
       'position:absolute;top:' + settings.offsetTop + 'px;' +
       'right:' + (host.clientWidth - settings.offsetLeft + 8) + 'px;';
     if (panel && panel.style.display !== 'none') positionPanel();
   }
-
+ 
   // ───────── окно ─────────
   function positionPanel() {
     const r = btn.getBoundingClientRect();
     panel.style.top = r.bottom + 8 + 'px';
     panel.style.right = Math.max(8, window.innerWidth - r.right) + 'px';
   }
-
+ 
   function togglePanel() {
     if (!panel) buildPanel();
     const open = panel.style.display === 'none';
     panel.style.display = open ? 'block' : 'none';
     if (open) positionPanel();
   }
-
+ 
   function buildPanel() {
     panel = document.createElement('div');
     panel.id = 'gm-filler';
@@ -141,25 +142,25 @@
           background:#fff;color:#5f6568;font-weight:700">СБРОС</button>
       </div>`;
     document.body.appendChild(panel);
-
+ 
     const $ = (s) => panel.querySelector(s);
     const status = (t) => ($('#gm-status').textContent = t);
     const bar = (n, total) => ($('#gm-bar').style.width = total ? (n / total) * 100 + '%' : '0');
     let queue = [];
     let pos = 0;
-
+ 
     $('#gm-close').onclick = () => (panel.style.display = 'none');
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && panel.style.display !== 'none') panel.style.display = 'none';
     });
-
+ 
     $('#gm-text').addEventListener('input', () => {
       queue = parseGm($('#gm-text').value);
       pos = 0;
       bar(0, 0);
       status(queue.length ? `Найдено ГМ: ${queue.length}. Первый: ${queue[0]}` : 'ГМ не найдены');
     });
-
+ 
     $('#gm-clear').onclick = () => {
       running = false;
       $('#gm-text').value = '';
@@ -168,12 +169,12 @@
       bar(0, 0);
       status('Очищено');
     };
-
+ 
     $('#gm-stop').onclick = () => {
       running = false;
       status(`Остановлено: ${pos}/${queue.length}`);
     };
-
+ 
     $('#gm-start').onclick = async () => {
       if (running) return;
       if (!queue.length) queue = parseGm($('#gm-text').value);
@@ -191,13 +192,13 @@
         status(`${pos}/${queue.length}: ${queue[pos - 1]}`);
         await sleep(delay);
         const cur = getInput();
-        if (cur && cur.value) setValue(cur, '');
+        if (cur && cur.value) setValue(cur, ''); // если страница сама не очистила
       }
       if (pos >= queue.length) status(`Готово: ${queue.length} шт.`);
       running = false;
     };
   }
-
+ 
   // ───────── цикл: показываем кнопку только на экране консолидации ─────────
   setInterval(() => {
     const settings = findSettingsBtn();
@@ -211,3 +212,4 @@
     }
   }, 500);
 })();
+ 
