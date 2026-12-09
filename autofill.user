@@ -1,0 +1,438 @@
+// ==UserScript==
+// @name         ЕК5 Перемеры — автозаполнение ВГХ
+// @namespace    ek5-peremer-autofill
+// @version      2.2
+// @description  Автозаполнение полей длина/ширина/высота/вес в панели перемеров ЕК5 + автоматический Enter и звуковой сигнал
+// @author       tg: @mrazkakayato
+// @match        https://ek5.cdek.ru/*
+// @grant        GM_setValue
+// @grant        GM_getValue
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  // ===== НАСТРОЙКИ ПО УМОЛЧАНИЮ (режим "фиксированные значения") =====
+  // null — поле не трогать в фикс-режиме
+  const DEFAULT_FIXED = {
+    length: 5,
+    width: 5,
+    height: 5,
+    weight: null,
+  };
+
+  // Задержка перед Enter после ввода данных (мс), чтобы Angular успел обработать значения
+  const ENTER_DELAY_MS = 150;
+
+  function loadFixed() {
+    try {
+      const raw = GM_getValue('ek5_fixed_vgh', null);
+      if (raw) return JSON.parse(raw);
+    } catch (e) {}
+    return { ...DEFAULT_FIXED };
+  }
+
+  function saveFixed(obj) {
+    try {
+      GM_setValue('ek5_fixed_vgh', JSON.stringify(obj));
+    } catch (e) {}
+  }
+
+  let FIXED = loadFixed();
+
+  // ===== РЕЖИМ РАБОТЫ: 'fixed' | 'plus1' | 'normal' =====
+
+  function loadMode() {
+    try {
+      return GM_getValue('ek5_mode', 'normal');
+    } catch (e) {
+      return 'normal';
+    }
+  }
+
+  function saveMode(mode) {
+    try {
+      GM_setValue('ek5_mode', mode);
+    } catch (e) {}
+  }
+
+  let ACTIVE_MODE = loadMode();
+
+  // ===== АВТО-ENTER И ЗВУК (вкл/выкл) =====
+
+  function loadBool(key, def) {
+    try {
+      const v = GM_getValue(key, def);
+      return v === true || v === 'true';
+    } catch (e) {
+      return def;
+    }
+  }
+
+  function saveBool(key, val) {
+    try {
+      GM_setValue(key, val);
+    } catch (e) {}
+  }
+
+  let AUTO_ENTER = loadBool('ek5_auto_enter', false);
+  let SOUND_ON = loadBool('ek5_sound', true);
+
+  // ===== ЗВУК =====
+
+  let audioCtx = null;
+
+  function getAudioCtx() {
+    if (!audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      audioCtx = new AC();
+    }
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    return audioCtx;
+  }
+
+  function beep(freq, startOffset, duration) {
+    const ctx = getAudioCtx();
+    if (!ctx) return;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.value = freq;
+    const t0 = ctx.currentTime + startOffset;
+    gain.gain.setValueAtTime(0.0001, t0);
+    gain.gain.exponentialRampToValueAtTime(0.25, t0 + 0.01);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + duration);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(t0);
+    osc.stop(t0 + duration + 0.02);
+  }
+
+  function playNotification() {
+    if (!SOUND_ON) return;
+    try {
+      beep(880, 0, 0.12);
+      beep(1320, 0.13, 0.18);
+    } catch (e) {}
+  }
+
+  // ===== УТИЛИТЫ РАБОТЫ С ПОЛЯМИ =====
+
+  function findWrapper(panel, name) {
+    return panel.querySelector(`[formcontrolname="${name}"]`);
+  }
+
+  function findInput(panel, name) {
+    const wrapper = findWrapper(panel, name);
+    if (!wrapper) return null;
+
+    return wrapper.matches('input') ? wrapper : wrapper.querySelector('input');
+  }
+
+  function getCurrentValue(panel, name) {
+    const wrapper = findWrapper(panel, name);
+    if (!wrapper) return null;
+    const container = wrapper.closest('.flex.flex-col.gap-1') || wrapper.parentElement;
+    const caption = container ? container.querySelector('.caption-secondary') : null;
+    if (!caption) return null;
+    const match = caption.textContent.replace(',', '.').match(/[\d.]+/);
+    return match ? parseFloat(match[0]) : null;
+  }
+
+  function setField(panel, name, value) {
+    if (value === null || value === undefined || value === '') return false;
+    const input = findInput(panel, name);
+    if (!input) return false;
+
+    input.focus();
+    const nativeSetter = Object.getOwnPropertyDescriptor(
+      window.HTMLInputElement.prototype,
+      'value'
+    ).set;
+    nativeSetter.call(input, String(value));
+
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    input.blur();
+    input.dispatchEvent(new Event('blur', { bubbles: true }));
+    return true;
+  }
+
+  // ===== ENTER =====
+
+  function findSaveButton(panel) {
+    const roots = [panel, document];
+    for (const root of roots) {
+      const labels = root.querySelectorAll('span[data-pc-section="label"]');
+      for (const span of labels) {
+        if (span.textContent.trim() === 'Сохранить') {
+          const btn = span.closest('button');
+          if (btn) return btn;
+        }
+      }
+    }
+    return null;
+  }
+
+  function pressEnter(panel, attempt = 0) {
+    if (!document.contains(panel)) return;
+
+    const btn = findSaveButton(panel);
+    if (!btn || btn.disabled || btn.getAttribute('aria-disabled') === 'true') {
+      if (attempt < 10) {
+        setTimeout(() => pressEnter(panel, attempt + 1), 100);
+      }
+      return;
+    }
+
+    btn.click();
+    playNotification();
+  }
+
+  function scheduleEnter(panel) {
+    setTimeout(() => pressEnter(panel), ENTER_DELAY_MS);
+  }
+
+  // ===== ДЕЙСТВИЯ =====
+
+  function fillFixed(panel) {
+    const r = [
+      setField(panel, 'length', FIXED.length),
+      setField(panel, 'width', FIXED.width),
+      setField(panel, 'height', FIXED.height),
+      setField(panel, 'weight', FIXED.weight),
+    ];
+    return r.some(Boolean);
+  }
+
+  function fillCurrentPlusOne(panel) {
+    let any = false;
+    ['length', 'width', 'height'].forEach((name) => {
+      const cur = getCurrentValue(panel, name);
+      if (cur !== null) any = setField(panel, name, Math.round(cur + 1)) || any;
+    });
+    const w = getCurrentValue(panel, 'weight');
+    if (w !== null) {
+      any = setField(panel, 'weight', Math.round((w + 0.11) * 100) / 100) || any;
+    }
+    return any;
+  }
+
+  function applyMode(panel, mode) {
+    if (mode === 'fixed') return fillFixed(panel);
+    if (mode === 'plus1') return fillCurrentPlusOne(panel);
+    return false;
+  }
+
+  function openSettings() {
+    const l = prompt('Длина, см (пусто = не трогать):', FIXED.length ?? '');
+    if (l === null) return;
+    const w = prompt('Ширина, см (пусто = не трогать):', FIXED.width ?? '');
+    if (w === null) return;
+    const h = prompt('Высота, см (пусто = не трогать):', FIXED.height ?? '');
+    if (h === null) return;
+    const wt = prompt('Вес, кг (пусто = не трогать):', FIXED.weight ?? '');
+    if (wt === null) return;
+
+    FIXED = {
+      length: l === '' ? null : parseFloat(l.replace(',', '.')),
+      width: w === '' ? null : parseFloat(w.replace(',', '.')),
+      height: h === '' ? null : parseFloat(h.replace(',', '.')),
+      weight: wt === '' ? null : parseFloat(wt.replace(',', '.')),
+    };
+    saveFixed(FIXED);
+  }
+
+  // ===== ИНЪЕКЦИЯ ПАНЕЛИ УПРАВЛЕНИЯ РЕЖИМОМ =====
+
+  const BTN_MARKER = 'data-ek5-autofill-injected';
+  const WATCH_MARKER = 'data-ek5-autofill-watch';
+
+  const modeButtons = [];
+  let enterBtnEl = null;
+  let soundBtnEl = null;
+
+  function styleModeButton(btn, isActive) {
+    btn.style.border = isActive ? '2px solid #2563eb' : '1px solid #ccc';
+    btn.style.fontWeight = isActive ? '600' : '400';
+    btn.style.boxShadow = isActive ? '0 0 0 1px #2563eb inset' : 'none';
+  }
+
+  function refreshModeButtonsStyles() {
+    modeButtons.forEach(({ mode, el }) => styleModeButton(el, mode === ACTIVE_MODE));
+  }
+
+  function refreshToggleButtons() {
+    if (enterBtnEl) {
+      enterBtnEl.textContent = AUTO_ENTER ? 'Автосохр.: ВКЛ' : 'Автосохр.: выкл';
+      styleModeButton(enterBtnEl, AUTO_ENTER);
+    }
+    if (soundBtnEl) {
+      soundBtnEl.textContent = SOUND_ON ? '🔔 Звук: ВКЛ' : '🔕 Звук: выкл';
+      styleModeButton(soundBtnEl, SOUND_ON);
+    }
+  }
+
+  function setActiveMode(panel, mode) {
+    ACTIVE_MODE = mode;
+    saveMode(mode);
+    refreshModeButtonsStyles();
+    applyMode(panel, mode);
+  }
+
+  function injectButtons(panel) {
+    if (panel.querySelector(`[${BTN_MARKER}]`)) return; // уже вставлено
+
+    const vghForm = panel.querySelector('form.grid');
+    if (!vghForm) return;
+
+    modeButtons.length = 0;
+
+    const toolbar = document.createElement('div');
+    toolbar.setAttribute(BTN_MARKER, '1');
+    toolbar.style.cssText =
+      'display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap;align-items:center;';
+
+    const mkBtn = (text, bg) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = text;
+      btn.style.cssText = `padding:6px 12px;border-radius:6px;background:${bg};cursor:pointer;font-size:13px;`;
+      return btn;
+    };
+
+    const fixedBtn = mkBtn('Фикс. ВГХ', '#e8f4ff');
+    fixedBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setActiveMode(panel, 'fixed');
+    });
+
+    const plus1Btn = mkBtn('Текущие +1', '#e8ffe8');
+    plus1Btn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setActiveMode(panel, 'plus1');
+    });
+
+    const normalBtn = mkBtn('Обычный режим', '#fff2e8');
+    normalBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setActiveMode(panel, 'normal');
+    });
+
+    const enterBtn = mkBtn('', '#f5eaff');
+    enterBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      AUTO_ENTER = !AUTO_ENTER;
+      saveBool('ek5_auto_enter', AUTO_ENTER);
+      refreshToggleButtons();
+    });
+    enterBtnEl = enterBtn;
+
+    const soundBtn = mkBtn('', '#fffbe0');
+    soundBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      SOUND_ON = !SOUND_ON;
+      saveBool('ek5_sound', SOUND_ON);
+      refreshToggleButtons();
+      if (SOUND_ON) playNotification(); // проверка звука + разблокировка AudioContext кликом
+    });
+    soundBtnEl = soundBtn;
+
+    const settingsBtn = mkBtn('⚙', '#f2f2f2');
+    settingsBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openSettings();
+    });
+
+    modeButtons.push({ mode: 'fixed', el: fixedBtn });
+    modeButtons.push({ mode: 'plus1', el: plus1Btn });
+    modeButtons.push({ mode: 'normal', el: normalBtn });
+    refreshModeButtonsStyles();
+    refreshToggleButtons();
+
+    toolbar.appendChild(fixedBtn);
+    toolbar.appendChild(plus1Btn);
+    toolbar.appendChild(normalBtn);
+    toolbar.appendChild(enterBtn);
+    toolbar.appendChild(soundBtn);
+    toolbar.appendChild(settingsBtn);
+
+    vghForm.insertAdjacentElement('beforebegin', toolbar);
+  }
+
+  // ===== АВТОЗАПОЛНЕНИЕ ПРИ ЗАГРУЗКЕ ДАННЫХ ЗАКАЗА =====
+
+  function computeSignature(panel) {
+    const vals = ['length', 'width', 'height', 'weight'].map((n) =>
+      getCurrentValue(panel, n)
+    );
+    if (vals.some((v) => v === null)) return null;
+
+    const titleEl = panel.querySelector('.title-h2');
+    const orderId = titleEl ? titleEl.textContent.trim() : '';
+    if (!orderId) return null;
+
+    return orderId + '::' + vals.join('|');
+  }
+
+  const panelState = new WeakMap();
+  const POLL_INTERVAL_MS = 200;
+
+  function watchPanelData(panel) {
+    if (panel.hasAttribute(WATCH_MARKER)) return;
+    panel.setAttribute(WATCH_MARKER, '1');
+    const state = { lastSig: null };
+    panelState.set(panel, state);
+
+    const interval = setInterval(() => {
+      if (!document.contains(panel)) {
+        clearInterval(interval);
+        return;
+      }
+      const sig = computeSignature(panel);
+      if (sig && sig !== state.lastSig) {
+        state.lastSig = sig;
+        if (ACTIVE_MODE !== 'normal') {
+          const filled = applyMode(panel, ACTIVE_MODE);
+          if (filled && AUTO_ENTER) scheduleEnter(panel);
+        }
+      }
+    }, POLL_INTERVAL_MS);
+  }
+
+  // ===== НАБЛЮДЕНИЕ ЗА ПОЯВЛЕНИЕМ ПАНЕЛИ =====
+
+  function findPanel() {
+    // ищем сайдбар, где точно есть поле "length" — так не спутаем с другими сайдбарами
+    const candidates = document.querySelectorAll('[data-pc-name="sidebar"]');
+    for (const c of candidates) {
+      if (c.querySelector('[formcontrolname="length"]')) return c;
+    }
+    return null;
+  }
+
+  const observer = new MutationObserver(() => {
+    const panel = findPanel();
+    if (panel) {
+      injectButtons(panel);
+      watchPanelData(panel);
+    }
+  });
+
+  observer.observe(document.body, { childList: true, subtree: true });
+
+  // на случай если панель уже открыта при загрузке скрипта
+  const initial = findPanel();
+  if (initial) {
+    injectButtons(initial);
+    watchPanelData(initial);
+  }
+})();
