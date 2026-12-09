@@ -1,0 +1,213 @@
+// ==UserScript==
+// @name         CDEK ЭК5: автовставка ГМ
+// @namespace    ek5-gm-autofill
+// @version      3.0
+// @description  Кнопка "Вставка ГМ" слева от "Настройка" на экране комплексной консолидации; выпадающее окно вставляет ГМ по одному и жмёт Enter
+// @author       tg: @mrazkakayato
+// @match        https://ek5.cdek.ru/*
+// @run-at       document-idle
+// @grant        none
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  const INPUT_SEL = 'cdek-input[formcontrolname="barcode"] input';
+  const TABS_SEL = 'app-filter cdek-button-toggle[formcontrolname="tabs"]'; // Раскладка/Сборка/Пломбы/Удаление
+  const HEADER_NAME = '№ ГМ';
+  const ACCENT = '#13999a';
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  let btn = null;
+  let panel = null;
+  let running = false;
+
+  // ───────── поиск элементов ─────────
+  const getInput = () => document.querySelector(INPUT_SEL);
+
+  function findSettingsBtn() {
+    const list = document.querySelectorAll('.search-field-block__buttons > cdek-button');
+    for (const el of list) {
+      const t = el.querySelector('.button__title');
+      if (t && t.textContent.trim().toLowerCase() === 'настройка') return el;
+    }
+    return null;
+  }
+
+  // ───────── работа с полем ─────────
+  function setValue(input, value) {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    input.focus();
+    setter.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+
+  function pressEnter(input) {
+    const o = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
+    input.dispatchEvent(new KeyboardEvent('keydown', o));
+    input.dispatchEvent(new KeyboardEvent('keypress', o));
+    input.dispatchEvent(new KeyboardEvent('keyup', o));
+  }
+
+  function parseGm(text) {
+    const out = [];
+    let col = -1;
+    for (const line of text.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const cells = line.split('\t').map((c) => c.trim().replace(/^"|"$/g, ''));
+      const h = cells.findIndex((c) => c === HEADER_NAME || c.replace(/\s+/g, '') === '№ГМ');
+      if (h !== -1) { col = h; continue; } // заголовок пропускается
+      if (col !== -1) {
+        if (cells[col]) out.push(cells[col]);
+      } else {
+        const m = line.match(/\[ITM\]\d+/);
+        out.push(m ? m[0] : cells[0]);
+      }
+    }
+    return out;
+  }
+
+  // ───────── кнопка ─────────
+  function placeButton(settings) {
+    const host = settings.parentElement;
+    if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
+
+    if (!btn || !btn.isConnected) {
+      btn = settings.cloneNode(true); // клон подхватывает родной стиль кнопки
+      btn.id = 'gm-filler-btn';
+      btn.removeAttribute('disabled');
+      btn.classList.remove('disabled');
+      const inner = btn.querySelector('button');
+      if (inner) inner.removeAttribute('disabled');
+      const title = btn.querySelector('.button__title');
+      if (title) title.textContent = 'Вставка ГМ';
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        togglePanel();
+      });
+      host.appendChild(btn);
+    }
+    btn.style.cssText =
+      'position:absolute;top:' + settings.offsetTop + 'px;' +
+      'right:' + (host.clientWidth - settings.offsetLeft + 8) + 'px;';
+    if (panel && panel.style.display !== 'none') positionPanel();
+  }
+
+  // ───────── окно ─────────
+  function positionPanel() {
+    const r = btn.getBoundingClientRect();
+    panel.style.top = r.bottom + 8 + 'px';
+    panel.style.right = Math.max(8, window.innerWidth - r.right) + 'px';
+  }
+
+  function togglePanel() {
+    if (!panel) buildPanel();
+    const open = panel.style.display === 'none';
+    panel.style.display = open ? 'block' : 'none';
+    if (open) positionPanel();
+  }
+
+  function buildPanel() {
+    panel = document.createElement('div');
+    panel.id = 'gm-filler';
+    panel.style.cssText =
+      'position:fixed;z-index:2147483647;width:340px;background:#fff;color:#2b2f33;display:none;' +
+      'border:1px solid #d5d9db;border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.28);' +
+      'padding:14px;font:14px Roboto,Arial,sans-serif;box-sizing:border-box';
+    panel.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+        <b style="font-size:15px">Вставка ГМ</b>
+        <span id="gm-close" title="Закрыть (Esc)" style="cursor:pointer;font-size:18px;line-height:1;color:#919699">✕</span>
+      </div>
+      <textarea id="gm-text" placeholder="Вставь таблицу целиком (Ctrl+V)"
+        style="width:100%;height:96px;box-sizing:border-box;padding:8px;font:12px Roboto,Arial,sans-serif;
+               border:1px solid #c6cacc;border-radius:4px;resize:vertical;outline:none"></textarea>
+      <div style="display:flex;align-items:center;justify-content:space-between;margin:10px 0">
+        <span style="color:#5f6568">Пауза между ГМ, мс</span>
+        <input id="gm-delay" type="number" value="800" min="100" step="100"
+          style="width:80px;padding:4px 6px;border:1px solid #c6cacc;border-radius:4px">
+      </div>
+      <div style="height:6px;background:#e3e5e5;border-radius:3px;overflow:hidden">
+        <div id="gm-bar" style="height:100%;width:0;background:${ACCENT};transition:width .15s"></div>
+      </div>
+      <div id="gm-status" style="margin:8px 0 12px;color:#5f6568;min-height:18px">Жду данные</div>
+      <div style="display:flex;gap:8px">
+        <button id="gm-start" style="flex:2;padding:9px;cursor:pointer;border:0;border-radius:4px;
+          background:${ACCENT};color:#fff;font-weight:700;letter-spacing:.5px">СТАРТ</button>
+        <button id="gm-stop" style="flex:1;padding:9px;cursor:pointer;border:1px solid ${ACCENT};border-radius:4px;
+          background:#fff;color:${ACCENT};font-weight:700">СТОП</button>
+        <button id="gm-clear" style="flex:1;padding:9px;cursor:pointer;border:1px solid #c6cacc;border-radius:4px;
+          background:#fff;color:#5f6568;font-weight:700">СБРОС</button>
+      </div>`;
+    document.body.appendChild(panel);
+
+    const $ = (s) => panel.querySelector(s);
+    const status = (t) => ($('#gm-status').textContent = t);
+    const bar = (n, total) => ($('#gm-bar').style.width = total ? (n / total) * 100 + '%' : '0');
+    let queue = [];
+    let pos = 0;
+
+    $('#gm-close').onclick = () => (panel.style.display = 'none');
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && panel.style.display !== 'none') panel.style.display = 'none';
+    });
+
+    $('#gm-text').addEventListener('input', () => {
+      queue = parseGm($('#gm-text').value);
+      pos = 0;
+      bar(0, 0);
+      status(queue.length ? `Найдено ГМ: ${queue.length}. Первый: ${queue[0]}` : 'ГМ не найдены');
+    });
+
+    $('#gm-clear').onclick = () => {
+      running = false;
+      $('#gm-text').value = '';
+      queue = [];
+      pos = 0;
+      bar(0, 0);
+      status('Очищено');
+    };
+
+    $('#gm-stop').onclick = () => {
+      running = false;
+      status(`Остановлено: ${pos}/${queue.length}`);
+    };
+
+    $('#gm-start').onclick = async () => {
+      if (running) return;
+      if (!queue.length) queue = parseGm($('#gm-text').value);
+      if (!queue.length) return status('Нет данных');
+      running = true;
+      while (running && pos < queue.length) {
+        const input = getInput();
+        if (!input) { status('Поле ввода не найдено'); break; }
+        const delay = Math.max(100, +$('#gm-delay').value || 800);
+        setValue(input, queue[pos]);
+        await sleep(80);
+        pressEnter(input);
+        pos++;
+        bar(pos, queue.length);
+        status(`${pos}/${queue.length}: ${queue[pos - 1]}`);
+        await sleep(delay);
+        const cur = getInput();
+        if (cur && cur.value) setValue(cur, '');
+      }
+      if (pos >= queue.length) status(`Готово: ${queue.length} шт.`);
+      running = false;
+    };
+  }
+
+  // ───────── цикл: показываем кнопку только на экране консолидации ─────────
+  setInterval(() => {
+    const settings = findSettingsBtn();
+    const onScreen = settings && getInput() && document.querySelector(TABS_SEL);
+    if (onScreen) {
+      placeButton(settings);
+    } else {
+      running = false;
+      if (btn) btn.remove();
+      if (panel) panel.style.display = 'none';
+    }
+  }, 500);
+})();
